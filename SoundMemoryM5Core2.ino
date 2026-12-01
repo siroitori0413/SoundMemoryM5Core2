@@ -7,6 +7,16 @@
 #include <M5GFX.h>
 #include <M5Unified.h>
 
+// WAVヘッダを解析して音声データの開始位置とパラメータを取得
+// ※ Arduinoの自動プロトタイプ生成は最初の関数の直前に挿入されるため、
+//   関数の引数で使う型は、最初の関数定義より前に置く必要がある
+struct WavHeader {
+    uint32_t sampleRate;
+    uint16_t bitsPerSample;
+    uint16_t numChannels;
+    uint32_t dataSize;
+};
+
 #define PIN_SDA 32
 #define PIN_SCL 33
 
@@ -24,6 +34,9 @@
 #define SLOT_HEIGHT 152.1
 
 #define BUFFER_SIZE 512
+
+// RFIDを確認する間隔(ms)。タッチは毎ループ確認するので、この値はタッチ反応に影響しない
+#define RFID_POLL_INTERVAL_MS 150
 
 #define UID_01 "534109EA"
 #define UID_02 "034E405B"
@@ -61,9 +74,40 @@ String cardPresent[2] = {"", ""};
 // String playSoundFile[2] = {"", ""};
 char playSoundFile[2][128] = {"", ""};
 
-bool isPlaying = false;
-bool isPrevPlaying = false;
+volatile bool isPlaying = false;  // 音声タスクと共有するので volatile
+bool isPrevPlaying = false;       // 前回のRFID確認時点の isBusy() の値
 bool isWon = false;
+
+unsigned long lastRfidPoll = 0;
+
+// 再生中、または再生要求を受け付けて音声タスクが開始するのを待っている状態
+// (playSound() 直後は isPlaying がまだ false なので、これで判定する)
+inline bool isBusy() {
+  return isPlaying || ((volatile const char*)playSoundFile[0])[0] != '\0';
+}
+
+// ===== スロット画像の描画キャッシュ =====
+// 同じ画像をSDから読んでデコードし直すのを避けるため、現在の表示状態を覚えておく
+enum SlotImg { IMG_UNKNOWN = -1, IMG_OFF = 0, IMG_ON = 1, IMG_PLAYING = 2 };
+int slotImg[2] = {IMG_UNKNOWN, IMG_UNKNOWN};
+
+void drawSlot(int ch, int img) {
+  if (slotImg[ch] == img) return;  // すでに同じ画像なら何もしない
+  const char* path = (img == IMG_ON)      ? "/ON.jpg"
+                   : (img == IMG_PLAYING) ? "/ON_Playing.jpg"
+                                          : "/OFF.jpg";
+  int x = (ch == 0) ? SLOT0_CARD_X : SLOT1_CARD_X;
+  int y = (ch == 0) ? SLOT0_CARD_Y : SLOT1_CARD_Y;
+  M5.Lcd.drawJpgFile(SD, path, x, y);
+  slotImg[ch] = img;
+}
+
+// 全画面を描き直す（スロット部分も上書きされるのでキャッシュを無効化）
+void drawFullScreen(const char* path) {
+  M5.Lcd.drawJpgFile(SD, path, 0, 0);
+  slotImg[0] = IMG_UNKNOWN;
+  slotImg[1] = IMG_UNKNOWN;
+}
 
 // UID_01〜UID_20 を配列で管理（インデックス0〜9がセット1、10〜19がセット2）
 const char* allUIDs[] = {
@@ -108,14 +152,6 @@ int pairIndex[20] = {
 int set1SoundMap[5] = {0,1,2,3,4};
 // セット2の番号→音源インデックスのマッピング（シャッフルで変わる）
 int set2SoundMap[5] = {0,1,2,3,4};
-
-// WAVヘッダを解析して音声データの開始位置とパラメータを取得
-struct WavHeader {
-    uint32_t sampleRate;
-    uint16_t bitsPerSample;
-    uint16_t numChannels;
-    uint32_t dataSize;
-};
 
 void device_init(){
   if (!device.begin(Wire1)) {
@@ -179,7 +215,7 @@ void setup() {
   delay(500);
 
   // 初期画面
-  M5.Lcd.drawJpgFile(SD, "/OFF_OFF.jpg", 0, 0);
+  drawFullScreen("/OFF_OFF.jpg");
 
   // ボタン
   int w = M5.Lcd.width();
@@ -385,7 +421,8 @@ void taskPlaySound(void *parameter){
       playSoundFile[0][0] = '\0';
     }
 
-    delay(100);
+    // 再生要求から再生開始までの遅延を小さくする (100ms → 10ms)
+    delay(10);
   }
 }
 
@@ -393,28 +430,14 @@ bool checkAndSetSlot(int channel){
   bool changeState = false;
 
   tcaselect(channel);
-  
-  int card_x;
-  int card_y;
-  int card_other_x;
-  int card_other_y;
-  if (channel == 0){
-    card_x = SLOT0_CARD_X;
-    card_y = SLOT0_CARD_Y;
-    card_other_x = SLOT1_CARD_X;
-    card_other_y = SLOT1_CARD_Y;
-  }else{
-    card_x = SLOT1_CARD_X;
-    card_y = SLOT1_CARD_Y;
-    card_other_x = SLOT0_CARD_X;
-    card_other_y = SLOT0_CARD_Y;
-  }
+
+  const int otherChannel = (channel == 0) ? 1 : 0;
 
   // Serial.printf("cardPresent[%d]=%d\n", channel, cardPresent[channel]);
 
-  if (isWon && !isPlaying){
+  if (isWon && !isBusy()){
     // 前回Winで音楽再生中ではない場合の背景設定
-    M5.Lcd.drawJpgFile(SD, "/OFF_OFF.jpg", 0, 0);
+    drawFullScreen("/OFF_OFF.jpg");
     isWon = false;
   }
 
@@ -434,7 +457,7 @@ bool checkAndSetSlot(int channel){
       Serial.println(F("This tag / card is not of type MIFARE Classic.\n"));
       delay(500);
       // 画面更新:カードOFF
-      M5.Lcd.drawJpgFile(SD, "/OFF.jpg", card_x, card_y);
+      drawSlot(channel, IMG_OFF);
       return false;
     }
     
@@ -447,7 +470,7 @@ bool checkAndSetSlot(int channel){
     playSound("/system42_s16le.raw");
     //playRawFromSD("/system42_s16le.raw");
     // 画面更新:カードON
-    M5.Lcd.drawJpgFile(SD, "/ON.jpg", card_x, card_y);
+    drawSlot(channel, IMG_ON);
 
     // HALT状態にする⇒同じカードが当たり続けているときにPICC_IsNewCardPresentはFalseになり続ける
     mfrc522.PICC_HaltA();
@@ -465,28 +488,23 @@ bool checkAndSetSlot(int channel){
       }
 
       // 画面更新:カードOFF
-      M5.Lcd.drawJpgFile(SD, "/OFF.jpg", card_x, card_y);
+      drawSlot(channel, IMG_OFF);
       // 別のスロットについても表示を変更 (カードのリリースによってサウンドが止められたときの音符表示のリセット)
-      const int otherChannel = (channel == 0) ? 1 : 0; 
-      if (cardPresent[otherChannel] != ""){
-        M5.Lcd.drawJpgFile(SD, "/ON.jpg", card_other_x, card_other_y);
-      }else{
-        M5.Lcd.drawJpgFile(SD, "/OFF.jpg", card_other_x, card_other_y);
-      }
+      drawSlot(otherChannel, (cardPresent[otherChannel] != "") ? IMG_ON : IMG_OFF);
       
       cardPresent[channel] = "";
       changeState = true;
     }else{
       // カードが存在している
-      if (!isPlaying){
+      if (!isBusy()){
         // 音が再生中ではない
-        M5.Lcd.drawJpgFile(SD, "/ON.jpg", card_x, card_y);
+        // (drawSlot は表示が変わるときだけSDから読むので、毎回呼んでもよい)
+        drawSlot(channel, IMG_ON);
 
-        if (isPrevPlaying != isPlaying){
+        if (isPrevPlaying){
           // 音が終了したタイミングの時
           changeState = true;
           Serial.printf("channel[%d]\n", channel);
-          Serial.println("aaa");
         }
       }
     }
@@ -573,40 +591,91 @@ void showShuffleDialog() {
         break;
       }
     }
-    delay(50);
+    // 短いタップを取りこぼさないよう、ポーリング間隔を短くする (50ms → 10ms)
+    delay(10);
   }
 
   // ダイアログを閉じる（画面を再描画）
   // カードの状態に応じて背景を戻す
-  if (isWon) {
-    M5.Lcd.drawJpgFile(SD, "/Win.jpg", 0, 0);
-  } else {
-    M5.Lcd.drawJpgFile(SD, "/OFF_OFF.jpg", 0, 0);
-  }
+  drawFullScreen(isWon ? "/Win.jpg" : "/OFF_OFF.jpg");
   // 各スロットの表示を現在の状態で再描画
-  if (cardPresent[0] != "") M5.Lcd.drawJpgFile(SD, "/ON.jpg", SLOT0_CARD_X, SLOT0_CARD_Y);
-  else                      M5.Lcd.drawJpgFile(SD, "/OFF.jpg", SLOT0_CARD_X, SLOT0_CARD_Y);
-  if (cardPresent[1] != "") M5.Lcd.drawJpgFile(SD, "/ON.jpg", SLOT1_CARD_X, SLOT1_CARD_Y);
-  else                      M5.Lcd.drawJpgFile(SD, "/OFF.jpg", SLOT1_CARD_X, SLOT1_CARD_Y);
+  drawSlot(0, (cardPresent[0] != "") ? IMG_ON : IMG_OFF);
+  drawSlot(1, (cardPresent[1] != "") ? IMG_ON : IMG_OFF);
   button.drawButton();
 }
 
-void loop() {
-//  Serial.println("loop");
-  M5.update();
+// ===== 画面タッチ処理（毎ループ呼ぶ） =====
+void handleTouch() {
+  // 音が鳴っている間、またはカードが1枚もセットされていない間はタッチを処理しない
+  if (isBusy()) return;
+  if (cardPresent[0] == "" && cardPresent[1] == "") return;
 
-  if (M5.BtnA.wasPressed()) {
-    showShuffleDialog();
-    M5.update();
+  auto touchDetail = M5.Touch.getDetail();
+  if (!touchDetail.wasPressed()) return;
+
+  // 画面がタッチされていたとき
+  if (cardPresent[0] != "" && cardPresent[1] != ""){
+    // カードが両方セットされている場合に、OPENボタンのタッチ判定
+    if (button.contains(touchDetail.x, touchDetail.y)){
+      // ボタンが押された
+      Serial.println("open button pressed");
+
+      button.setFillColor(TFT_GRAY);
+      button.setTextColor(TFT_WHITE);
+      button.drawButton();
+
+      // 画面更新:カードPlaying
+      drawSlot(0, IMG_PLAYING);
+      drawSlot(1, IMG_PLAYING);
+
+      Serial.printf("cardPresent[0]=%s, soundIndex=%d\n", cardPresent[0].c_str(), getSoundIndexByUID(cardPresent[0]));
+      Serial.printf("cardPresent[1]=%s, soundIndex=%d\n", cardPresent[1].c_str(), getSoundIndexByUID(cardPresent[1]));
+      if (getSoundIndexByUID(cardPresent[0]) == getSoundIndexByUID(cardPresent[1])) {
+        // 画面更新:WIN
+        drawFullScreen("/Win.jpg");
+        isWon = true;
+        //音声再生（非同期）
+        playSound(getSoundByUID(cardPresent[0]));
+      } else {
+        //音声を合成して再生
+        const char* filenames[] = {getSoundByUID(cardPresent[0]), getSoundByUID(cardPresent[1])};
+        playSoundMix(filenames);
+      }
+      return;
+    }
   }
 
-  bool changeState = false;
+  if (cardPresent[0] != ""){
+    // スロット0がセットされている場合に、カードのタッチ判定
+    if (touchDetail.x >= SLOT0_CARD_X && touchDetail.x <= SLOT0_CARD_X + SLOT_WIDTH &&
+        touchDetail.y >= SLOT0_CARD_Y && touchDetail.y <= SLOT0_CARD_Y + SLOT_HEIGHT){
+      Serial.println("SLOT0 card pressed");
+      // 画面更新:カードPlaying
+      drawSlot(0, IMG_PLAYING);
+      // 音を鳴らす
+      playSound(getSoundByUID(cardPresent[0]));
+      return;
+    }
+  }
+  if (cardPresent[1] != ""){
+    // スロット1がセットされている場合に、カードのタッチ判定
+    if (touchDetail.x >= SLOT1_CARD_X && touchDetail.x <= SLOT1_CARD_X + SLOT_WIDTH &&
+        touchDetail.y >= SLOT1_CARD_Y && touchDetail.y <= SLOT1_CARD_Y + SLOT_HEIGHT){
+      Serial.println("SLOT1 card pressed");
+      // 画面更新:カードPlaying
+      drawSlot(1, IMG_PLAYING);
+      // 音を鳴らす
+      playSound(getSoundByUID(cardPresent[1]));
+    }
+  }
+}
 
+// ===== RFID確認処理（一定間隔で呼ぶ） =====
+void pollRfid() {
   // 各スロットにおいてカードのタッチ状況を確認して表示設定
   bool changeState0 = checkAndSetSlot(0);
-  delay(100);
   bool changeState1 = checkAndSetSlot(1);
-  changeState =  (changeState0 || changeState1);
+  bool changeState = (changeState0 || changeState1);
 
   // ステータス変更時にはボタンの色を変更
   if (changeState){
@@ -620,69 +689,27 @@ void loop() {
     button.drawButton();
   }
 
-  if ((cardPresent[0] != "" || cardPresent[1] != "") && !isPlaying){
-    // 音が鳴っていなくてどちらかのカードがセットされている場合は画面のタッチ判定
-    auto touchDetail = M5.Touch.getDetail();
-    if (touchDetail.wasPressed()) {
-      // 画面がタッチされていたとき
-      if (cardPresent[0] != "" && cardPresent[1] != ""){
-        // カードが両方セットされている場合に、OPENボタンのタッチ判定 
-        if(button.contains(touchDetail.x, touchDetail.y)){
-          // ボタンが押された
-          Serial.println("open button pressed");
+  isPrevPlaying = isBusy();
+}
 
-          button.setFillColor(TFT_GRAY);
-          button.setTextColor(TFT_WHITE);
-          button.drawButton();
+void loop() {
+  M5.update();
 
-          // 画面更新:カードPlaying
-          M5.Lcd.drawJpgFile(SD, "/ON_Playing.jpg", SLOT0_CARD_X, SLOT0_CARD_Y);
-          M5.Lcd.drawJpgFile(SD, "/ON_Playing.jpg", SLOT1_CARD_X, SLOT1_CARD_Y);
-
-          // loop() 内のOPENボタン処理
-          Serial.printf("cardPresent[0]=%s, soundIndex=%d\n", cardPresent[0].c_str(), getSoundIndexByUID(cardPresent[0]));
-          Serial.printf("cardPresent[1]=%s, soundIndex=%d\n", cardPresent[1].c_str(), getSoundIndexByUID(cardPresent[1]));
-          if (getSoundIndexByUID(cardPresent[0]) == getSoundIndexByUID(cardPresent[1])) {
-            // 画面更新:WIN
-            M5.Lcd.drawJpgFile(SD, "/Win.jpg", 0, 0);
-            isWon = true;
-            //音声再生（非同期）
-            playSound(getSoundByUID(cardPresent[0]));
-          } else {
-            //音声を合成して再生
-            const char* filenames[] = {getSoundByUID(cardPresent[0]), getSoundByUID(cardPresent[1])};
-            playSoundMix(filenames);
-          }
-        }
-      }
-      if (cardPresent[0] != ""){
-        // スロット0がセットされている場合に、カードのタッチ判定
-        if (touchDetail.x >= SLOT0_CARD_X && touchDetail.x <= SLOT0_CARD_X + SLOT_WIDTH &&
-            touchDetail.y >= SLOT0_CARD_Y && touchDetail.y <= SLOT0_CARD_Y + SLOT_HEIGHT){
-          Serial.println("SLOT0 card pressed");
-          // 画面更新:カードPlaying
-          M5.Lcd.drawJpgFile(SD, "/ON_Playing.jpg", SLOT0_CARD_X, SLOT0_CARD_Y);
-          // 音を鳴らす
-          playSound(getSoundByUID(cardPresent[0]));
-        }
-      }
-      if (cardPresent[1] != ""){
-        // スロット1がセットされている場合に、カードのタッチ判定
-        if (touchDetail.x >= SLOT1_CARD_X && touchDetail.x <= SLOT1_CARD_X + SLOT_WIDTH &&
-            touchDetail.y >= SLOT1_CARD_Y && touchDetail.y <= SLOT1_CARD_Y + SLOT_HEIGHT){
-          Serial.println("SLOT1 card pressed");
-          // 画面更新:カードPlaying
-          M5.Lcd.drawJpgFile(SD, "/ON_Playing.jpg", SLOT1_CARD_X, SLOT1_CARD_Y);
-          // 音を鳴らす
-          playSound(getSoundByUID(cardPresent[1]));
-
-        }
-      }
-    }
+  if (M5.BtnA.wasPressed()) {
+    showShuffleDialog();
+    M5.update();
   }
 
-  isPrevPlaying = isPlaying;
-  delay(100);
+  // タッチは毎ループ(約5ms周期)で確認する
+  handleTouch();
+
+  // RFIDは一定間隔でだけ確認する
+  if (millis() - lastRfidPoll >= RFID_POLL_INTERVAL_MS) {
+    pollRfid();
+    lastRfidPoll = millis();
+  }
+
+  delay(5);
 }
 
 char* getSoundByUID(String uid) {
